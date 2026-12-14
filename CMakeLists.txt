@@ -29,7 +29,7 @@ wl_protocol(${WL_PROTOCOLS_DIR}/stable/xdg-shell/xdg-shell.xml xdg-shell)
 wl_protocol(${CMAKE_SOURCE_DIR}/protocol/wlr-layer-shell-unstable-v1.xml
             wlr-layer-shell-unstable-v1)
 
-add_executable(ocra main.c ${PROTO_SRCS})
+add_executable(ocra main.c draw.c ocr.c screenshot.c ${PROTO_SRCS})
 target_include_directories(ocra PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 target_link_libraries(ocra PRIVATE PkgConfig::WAYLAND PkgConfig::PANGOCAIRO)
 target_link_libraries(ocra PRIVATE

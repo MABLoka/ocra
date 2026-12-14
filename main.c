@@ -1,32 +1,30 @@
 #define _GNU_SOURCE
+#include "ocra.h"
+
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
-#include <cairo.h>
-#include <leptonica/allheaders.h>
 #include <linux/input-event-codes.h>
-#include <pango/pangocairo.h>
-#include <spawn.h>
 #include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <sys/mman.h>
-#include <sys/wait.h>
-#include <tesseract/capi.h>
-#include <time.h>
 #include <unistd.h>
-#include <wayland-client.h>
 #include <wayland-cursor.h>
+
+/* local helpers def*/
+void frame_done(void *data, struct wl_callback *cb, uint32_t time);
+void layer_closed(void *data, struct zwlr_layer_surface_v1 *ls);
+void layer_configure(void *data, struct zwlr_layer_surface_v1 *ls,
+                     uint32_t serial, uint32_t w, uint32_t h);
+static void buffer_release(void *data, struct wl_buffer *wl_buf);
+
 extern char **environ;
 
-struct buffer {
-  struct wl_buffer *wl;
-  cairo_surface_t *cairo;
-  int busy; /* 1 while the compositor is using it */
+/* local listners */
+const struct wl_callback_listener frame_listener = {.done = frame_done};
+const struct zwlr_layer_surface_v1_listener layer_listener = {
+    .configure = layer_configure,
+    .closed = layer_closed,
 };
-
-struct box {
-  double x, y, w, h;
-};
+static const struct wl_buffer_listener buffer_listener = {.release =
+                                                              buffer_release};
 
 /* globals from the registry */
 static struct wl_compositor *compositor;
@@ -36,6 +34,7 @@ static struct zwlr_layer_shell_v1 *layer_shell;
 static struct wl_display *display;
 
 /* surface and its buffers */
+
 static struct wl_surface *surface;
 static int width, height;
 static struct buffer buffers[2];
@@ -54,104 +53,18 @@ static double ptr_x, ptr_y; /* current pointer position */
 static int dragging;
 static double drag_x, drag_y; /* where the drag started */
 static struct box theBox;
+static double sel_x, sel_y; /* current selection position */
 
 static int running = 1;
 static int capture_pending;
 static int reading_pending;
 
-/* turn two corners into a box with positive width/height */
-static struct box make_box(double x0, double y0, double x1, double y1) {
-  struct box b;
-  b.x = x0 < x1 ? x0 : x1;
-  b.y = y0 < y1 ? y0 : y1;
-  b.w = x0 < x1 ? x1 - x0 : x0 - x1;
-  b.h = y0 < y1 ? y1 - y0 : y0 - y1;
-  return b;
-}
-
-/* ---- OCR ---- */
-#define OCR_PATH "/tmp/overlay-ocr.png"
-
-enum mode { MODE_SHOT, MODE_TEXT };
-static enum mode mode = MODE_SHOT;
-
-struct word {
-  char *text;
-  struct box r;
-  int line;
-  int selected;
-};
-static struct word *words;
-static int nwords;
-
 static int sel_dragging;
-static double sel_x, sel_y;
-static int configured; /* 0 while hidden, until a new configure arrives */
+static int configured;
 
-static int inside(struct box b, double x, double y) {
-  return x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h;
-}
-static int overlaps(struct box a, struct box b) {
-  return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h &&
-         b.y < a.y + a.h;
-}
-static void free_words(void) {
-  for (int i = 0; i < nwords; i++)
-    free(words[i].text);
-  free(words);
-  words = NULL;
-  nwords = 0;
-}
+static enum app_mode mode = MODE_SHOT;
 
-static void run_ocr(const char *path, struct box region) {
-  free_words();
-  PIX *pix = pixRead(path);
-  if (!pix)
-    return;
-  /* image pixels per logical pixel (2 on a 2x HiDPI screen) */
-  double scale = pixGetWidth(pix) / region.w;
-
-  TessBaseAPI *api = TessBaseAPICreate();
-  if (TessBaseAPIInit3(api, NULL, "eng") == 0) {
-    TessBaseAPISetImage2(api, pix);
-    if (TessBaseAPIRecognize(api, NULL) == 0) {
-      TessResultIterator *ri = TessBaseAPIGetIterator(api);
-      if (ri) {
-        TessPageIterator *pi = TessResultIteratorGetPageIterator(ri);
-        int line = -1, cap = 0;
-        do {
-          if (TessPageIteratorIsAtBeginningOf(pi, RIL_TEXTLINE))
-            line++;
-          char *txt = TessResultIteratorGetUTF8Text(ri, RIL_WORD);
-          int x1, y1, x2, y2;
-          if (txt && *txt &&
-              TessPageIteratorBoundingBox(pi, RIL_WORD, &x1, &y1, &x2, &y2)) {
-            if (nwords == cap) {
-              cap = cap ? cap * 2 : 64;
-              words = realloc(words, cap * sizeof *words);
-            }
-            words[nwords++] = (struct word){
-                .text = strdup(txt),
-                .r = {region.x + x1 / scale, region.y + y1 / scale,
-                      (x2 - x1) / scale, (y2 - y1) / scale},
-                .line = line,
-            };
-          }
-          if (txt)
-            TessDeleteText(txt);
-        } while (TessPageIteratorNext(pi, RIL_WORD));
-        TessResultIteratorDelete(ri);
-      }
-    }
-  } else {
-    fprintf(stderr,
-            "tesseract init failed (is tesseract-data-eng installed?)\n");
-  }
-  TessBaseAPIDelete(api);
-  pixDestroy(&pix);
-}
-
-static void hide_overlay(void) {
+void hide_overlay(void) {
   if (frame_cb) {
     wl_callback_destroy(frame_cb);
     frame_cb = NULL;
@@ -162,110 +75,43 @@ static void hide_overlay(void) {
   wl_display_roundtrip(display);
 }
 
-static void show_overlay(void) {
+void show_overlay(void) {
   wl_surface_commit(surface); /* compositor replies with configure → redraw */
 }
 
-static void run_grim(struct box b, const char *path) {
-  char geom[64];
-  snprintf(geom, sizeof geom, "%d,%d %dx%d", (int)b.x, (int)b.y, (int)b.w,
-           (int)b.h);
-  char *argv[] = {"grim", "-g", geom, (char *)path, NULL};
-  pid_t pid;
-  if (posix_spawnp(&pid, "grim", NULL, NULL, argv, environ) == 0)
-    waitpid(pid, NULL, 0);
-  else
-    perror("grim");
-}
-
-static void update_selection(void) {
-  struct box s = make_box(sel_x, sel_y, ptr_x, ptr_y);
-  if (s.w < 1)
-    s.w = 1; /* a plain click still selects one word */
-  if (s.h < 1)
-    s.h = 1;
-  for (int i = 0; i < nwords; i++)
-    words[i].selected = overlaps(s, words[i].r);
-}
-
-static void copy_selection(void) {
-  int any = 0;
-  for (int i = 0; i < nwords; i++)
-    any |= words[i].selected;
-  if (!any)
+static void render(void) {
+  if (!configured)
     return;
+  struct buffer *b = NULL;
+  for (int i = 0; i < 2; i++)
+    if (buffers[i].wl && !buffers[i].busy) {
+      b = &buffers[i];
+      break;
+    }
+  if (!b)
+    return; /* both in use; buffer_release will retry */
 
-  FILE *p = popen("wl-copy", "w");
-  if (!p)
-    return;
-  int first = 1, prev_line = -1;
-  for (int i = 0; i < nwords; i++) {
-    if (!words[i].selected)
-      continue;
-    if (!first)
-      fputc(words[i].line != prev_line ? '\n' : ' ', p);
-    fputs(words[i].text, p);
-    prev_line = words[i].line;
-    first = 0;
-  }
-  pclose(p);
-}
+  needs_redraw = 0;
+  struct draw_state st = {mode, dragging,
+                          dragging ? make_box(drag_x, drag_y, ptr_x, ptr_y)
+                                   : theBox};
+  paint(b, &st);
 
-static void draw_words(cairo_t *cr) {
-  cairo_set_source_rgba(cr, 0.2, 0.6, 1.0, 0.35);
-  for (int i = 0; i < nwords; i++) {
-    if (!words[i].selected)
-      continue;
-    struct box r = words[i].r;
-    cairo_rectangle(cr, r.x, r.y, r.w, r.h);
-  }
-  cairo_fill(cr);
-}
-
-/* ---- OCR END ---- */
-
-static void capture_box(struct box b) {
-  /* hide: a NULL buffer unmaps the surface */
-  if (frame_cb) {
-    wl_callback_destroy(frame_cb);
-    frame_cb = NULL;
-  }
-  wl_surface_attach(surface, NULL, 0, 0);
+  frame_cb = wl_surface_frame(surface); /* "tell me when to draw next" */
+  wl_callback_add_listener(frame_cb, &frame_listener, NULL);
+  wl_surface_attach(surface, b->wl, 0, 0);
+  wl_surface_damage_buffer(surface, 0, 0, width, height);
   wl_surface_commit(surface);
-  wl_display_roundtrip(display);
-
-  /* run grim */
-  time_t now = time(NULL);
-  char name[64];
-  strftime(name, sizeof name, "%Y-%m-%d_%H%M%S-ocra.png", localtime(&now));
-  char path[512];
-  snprintf(path, sizeof path, "%s/Pictures/%s", getenv("HOME"), name);
-
-  char geom[64];
-  snprintf(geom, sizeof geom, "%d,%d %dx%d", (int)b.x, (int)b.y, (int)b.w,
-           (int)b.h);
-  char *argv[] = {"grim", "-g", geom, path, NULL};
-  pid_t pid;
-  if (posix_spawnp(&pid, "grim", NULL, NULL, argv, environ) == 0)
-    waitpid(pid, NULL, 0);
-  else
-    perror("grim");
-
-  /* show again: an empty commit triggers a new configure, then a redraw */
-  wl_surface_commit(surface);
+  b->busy = 1;
 }
 
 /* ---------- buffers (created once, reused) ---------- */
-static void render(void);
-
 static void buffer_release(void *data, struct wl_buffer *wl_buf) {
   struct buffer *b = data;
   b->busy = 0;
   if (needs_redraw && !frame_cb)
     render(); /* we were waiting for a free buffer */
 }
-static const struct wl_buffer_listener buffer_listener = {.release =
-                                                              buffer_release};
 
 static void destroy_buffers(void) {
   for (int i = 0; i < 2; i++) {
@@ -281,7 +127,7 @@ static void destroy_buffers(void) {
   }
 }
 
-static int create_buffers(void) {
+int create_buffers(void) {
   int stride = cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, width);
   size_t size = (size_t)stride * height;
   pool_size = size * 2; /* room for two buffers */
@@ -315,109 +161,25 @@ static int create_buffers(void) {
   return 0;
 }
 
-/* ---------- drawing ---------- */
-static void draw_label(cairo_t *cr, const char *text, double x, double y) {
-  PangoLayout *layout = pango_cairo_create_layout(cr);
-  PangoFontDescription *font =
-      pango_font_description_from_string("Sans Bold 14");
-  pango_layout_set_font_description(layout, font);
-  pango_layout_set_text(layout, text, -1);
-  cairo_move_to(cr, x, y);
-  pango_cairo_show_layout(cr, layout);
-  pango_font_description_free(font);
-  g_object_unref(layout);
-}
-
-static void paint(struct buffer *b) {
-  cairo_t *cr = cairo_create(b->cairo);
-
-  /* dim background */
-  cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
-  cairo_set_source_rgba(cr, 0, 0, 0, 0.5);
-  cairo_paint(cr);
-
-  struct box bx = dragging ? make_box(drag_x, drag_y, ptr_x, ptr_y) : theBox;
-
-  /* finished theBox, plus the one being dragged */
-
-  /* clear the inside so the desktop shows through, like slurp */
-  cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
-  cairo_set_source_rgba(cr, 0, 0, 0, 0);
-  cairo_rectangle(cr, bx.x, bx.y, bx.w, bx.h);
-  cairo_fill(cr);
-
-  /* outline */
-  double dashes[] = {8.0, 4.0}; /* 8px line, 4px gap */
-  cairo_set_dash(cr, dashes, 2, 0.0);
-  cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
-  cairo_set_source_rgb(cr, 0.8, 0.8, 0.8);
-  cairo_set_line_width(cr, 1);
-  cairo_rectangle(cr, bx.x, bx.y, bx.w, bx.h);
-  cairo_stroke(cr);
-
-  cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
-  cairo_set_source_rgb(cr, 1, 1, 1);
-
-  if (mode == MODE_TEXT)
-    draw_words(cr);
-  if (dragging) {
-    char label[32];
-    snprintf(label, sizeof label, "%d × %d", (int)bx.w, (int)bx.h);
-    draw_label(cr, label, bx.x, bx.y + bx.h + 6);
-  } else {
-    if (mode == MODE_TEXT)
-      draw_label(cr, "OCR", 20, 20);
-    else if (mode == MODE_SHOT)
-      draw_label(cr, "Screenshot", 20, 20);
-  }
-
-  cairo_destroy(cr);
-  cairo_surface_flush(b->cairo);
-}
-
 /* ---------- frame pacing ---------- */
-static void frame_done(void *data, struct wl_callback *cb, uint32_t time) {
+void frame_done(void *data, struct wl_callback *cb, uint32_t time) {
   wl_callback_destroy(cb);
   frame_cb = NULL;
   if (needs_redraw)
     render(); /* something changed since the last frame */
 }
-static const struct wl_callback_listener frame_listener = {.done = frame_done};
-
-static void render(void) {
-  if (!configured)
-    return;
-  struct buffer *b = NULL;
-  for (int i = 0; i < 2; i++)
-    if (buffers[i].wl && !buffers[i].busy) {
-      b = &buffers[i];
-      break;
-    }
-  if (!b)
-    return; /* both in use; buffer_release will retry */
-
-  needs_redraw = 0;
-  paint(b);
-
-  frame_cb = wl_surface_frame(surface); /* "tell me when to draw next" */
-  wl_callback_add_listener(frame_cb, &frame_listener, NULL);
-  wl_surface_attach(surface, b->wl, 0, 0);
-  wl_surface_damage_buffer(surface, 0, 0, width, height);
-  wl_surface_commit(surface);
-  b->busy = 1;
-}
 
 /* mark that the screen is out of date; draw now if allowed, else at next frame
  */
-static void request_redraw(void) {
+void request_redraw(void) {
   needs_redraw = 1;
   if (!frame_cb)
     render();
 }
 
 /* ---------- layer surface ---------- */
-static void layer_configure(void *data, struct zwlr_layer_surface_v1 *ls,
-                            uint32_t serial, uint32_t w, uint32_t h) {
+void layer_configure(void *data, struct zwlr_layer_surface_v1 *ls,
+                     uint32_t serial, uint32_t w, uint32_t h) {
   zwlr_layer_surface_v1_ack_configure(ls, serial);
   configured = 1;
   if ((int)w != width || (int)h != height || !pool_data) {
@@ -431,38 +193,32 @@ static void layer_configure(void *data, struct zwlr_layer_surface_v1 *ls,
   }
   request_redraw();
 }
-static void layer_closed(void *data, struct zwlr_layer_surface_v1 *ls) {
-  running = 0;
-}
-static const struct zwlr_layer_surface_v1_listener layer_listener = {
-    .configure = layer_configure,
-    .closed = layer_closed,
-};
+void layer_closed(void *data, struct zwlr_layer_surface_v1 *ls) { running = 0; }
 
 /* ---------- pointer ---------- */
-static void ptr_enter(void *d, struct wl_pointer *p, uint32_t serial,
-                      struct wl_surface *s, wl_fixed_t sx, wl_fixed_t sy) {
+void ptr_enter(void *d, struct wl_pointer *p, uint32_t serial,
+               struct wl_surface *s, wl_fixed_t sx, wl_fixed_t sy) {
   ptr_x = wl_fixed_to_double(sx);
   ptr_y = wl_fixed_to_double(sy);
   if (cursor_image)
     wl_pointer_set_cursor(p, serial, cursor_surface, cursor_image->hotspot_x,
                           cursor_image->hotspot_y);
 }
-static void ptr_leave(void *d, struct wl_pointer *p, uint32_t serial,
-                      struct wl_surface *s) {}
+void ptr_leave(void *d, struct wl_pointer *p, uint32_t serial,
+               struct wl_surface *s) {}
 
-static void ptr_motion(void *d, struct wl_pointer *p, uint32_t time,
-                       wl_fixed_t sx, wl_fixed_t sy) {
+void ptr_motion(void *d, struct wl_pointer *p, uint32_t time, wl_fixed_t sx,
+                wl_fixed_t sy) {
   ptr_x = wl_fixed_to_double(sx);
   ptr_y = wl_fixed_to_double(sy);
   if (sel_dragging)
-    update_selection();
+    update_selection(sel_x, sel_y);
   if (dragging || sel_dragging)
     request_redraw();
 }
 
-static void ptr_button(void *d, struct wl_pointer *p, uint32_t serial,
-                       uint32_t time, uint32_t button, uint32_t state) {
+void ptr_button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t time,
+                uint32_t button, uint32_t state) {
   if (button != BTN_LEFT)
     return;
   if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
@@ -470,7 +226,7 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t serial,
       sel_dragging = 1; /* selecting text */
       sel_x = ptr_x;
       sel_y = ptr_y;
-      update_selection();
+      update_selection(sel_x, sel_y);
     } else {
       free_words();
       dragging = 1;
@@ -487,8 +243,9 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t serial,
   request_redraw();
 }
 
-static void ptr_axis(void *d, struct wl_pointer *p, uint32_t time,
-                     uint32_t axis, wl_fixed_t value) {}
+void ptr_axis(void *d, struct wl_pointer *p, uint32_t time, uint32_t axis,
+              wl_fixed_t value) {}
+
 static const struct wl_pointer_listener pointer_listener = {
     .enter = ptr_enter,
     .leave = ptr_leave,
@@ -616,8 +373,7 @@ int main(void) {
 
   surface = wl_compositor_create_surface(compositor);
   struct zwlr_layer_surface_v1 *ls = zwlr_layer_shell_v1_get_layer_surface(
-      layer_shell, surface, NULL, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY,
-      "overlay-demo");
+      layer_shell, surface, NULL, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "ocra");
   zwlr_layer_surface_v1_set_anchor(ls, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
                                            ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
                                            ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
